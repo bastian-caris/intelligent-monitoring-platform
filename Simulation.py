@@ -169,3 +169,54 @@ def simulate(
     })
 
     return df
+
+
+
+
+
+
+def print_summary(df: pd.DataFrame) -> None:  # Imprime resumen estadístico y distribución de fallas
+
+    print("RESUMEN DE SIMULACIÓN")
+    print("\n")
+    print(f"  Total de muestras   : {len(df):,}")
+    print(f"  Duración simulada   : {len(df) * SIM['dt_seconds'] / 3600:.1f} horas")
+    print(f"  Fecha inicio        : {df['timestamp'].iloc[0]}")
+    print(f"  Fecha fin           : {df['timestamp'].iloc[-1]}")
+    print(f"  Frecuencia          : cada {SIM['dt_seconds']} segundos")
+    print()
+    print("Distribución de fallas:")
+    counts = df["fault_label"].value_counts()
+    for label, count in counts.items():
+        pct = count / len(df) * 100
+        bar = "█" * int(pct / 2)
+        print(f"    {label:<18} {count:>6,}  {pct:5.1f}%  {bar}")
+    print()
+    print( "Estadísticas de variables clave:")
+    cols = ["speed_rpm", "winding_temp_c", "current_a", "vibration_x", "efficiency"]
+    print(df[cols].describe().round(2).to_string())
+    print("═" * 60 + "\n")
+
+    
+def main(): # Función principal para ejecutar la simulación y guardar resultados
+    parser = argparse.ArgumentParser(description="Simulador de motor eléctrico") # Se define parser para argumentos de línea de comandos
+    parser.add_argument("--hours",  type=float, default=72,  help="Duración en horas")
+    parser.add_argument("--dt",     type=int,   default=2,   help="Paso temporal (seg)")
+    parser.add_argument("--seed",   type=int,   default=42,  help="Semilla aleatoria")
+    parser.add_argument("--output", type=str,   default="data/raw/motor_data.csv",
+                        help="Ruta de salida del CSV")
+    args = parser.parse_args() # Se define args para almacenar los argumentos ingresados por el usuario
+
+    print(f"Simulando {args.hours}h de operación con dt={args.dt}s")
+    df = simulate(duration_hours=args.hours, dt_seconds=args.dt, seed=args.seed)
+
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out_path, index=False)
+    print(f"Datos guardados en: {out_path}  ({len(df):,} filas)")
+
+    print_summary(df) # Imprime resumen estadístico y distribución de fallas
+
+
+if __name__ == "__main__": # Ejecutar la función
+    main()
