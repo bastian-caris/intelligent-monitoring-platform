@@ -203,7 +203,7 @@ def main(): # Función principal para ejecutar la simulación y guardar resultad
     parser.add_argument("--hours",  type=float, default=72,  help="Duración en horas")
     parser.add_argument("--dt",     type=int,   default=2,   help="Paso temporal (seg)")
     parser.add_argument("--seed",   type=int,   default=42,  help="Semilla aleatoria")
-    parser.add_argument("--output", type=str,   default="data/raw/motor_data.csv",
+    parser.add_argument("--output", type=str,   default=r"C:\Users\tito_\project-ia-ml\Data\motor_data.csv",
                         help="Ruta de salida del CSV")
     args = parser.parse_args() # Se define args para almacenar los argumentos ingresados por el usuario
 
