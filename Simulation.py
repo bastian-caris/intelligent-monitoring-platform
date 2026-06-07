@@ -28,9 +28,144 @@ SIM = {                   # Diccionario con parámetros de simulación
 }
 
 FAULT_LABELS = {          # Diccionario para mapear etiquetas de falla a nombres legibles
-    0: "normal",
-    1: "overheating",
+                          # La idea es clasificar cada paso de tiempo con una etiqueta que indique si el motor está en condiciones normales o si presenta alguna falla específica
+    0: "normal",        
+    1: "overheating",   
     2: "imbalance",
-    3: "bearing_fault",
-    4: "overload",
+    3: "bearing_fault", 
+    4: "overload", 
 }
+
+
+
+
+def inject_faults(n_steps: int, rng: np.random.Generator) -> np.ndarray: # Función para inyectar fallas en la simulación
+
+    labels = np.zeros(n_steps, dtype=int) 
+
+    # Cada tipo de falla ocurre 2-3 veces, con duración variable
+
+    fault_specs = [
+        (1, 3, 600, 1200),  
+        (2, 4, 300, 900),
+        (3, 2, 800, 2000),
+        (4, 3, 400, 1000),
+    ]
+
+    for fault_type, n_events, dur_min, dur_max in fault_specs: # Iterar sobre cada tipo de falla y sus especificaciones
+        for _ in range(n_events):
+            start = rng.integers(0, n_steps - dur_max)
+            duration = rng.integers(dur_min, dur_max)
+            labels[start : start + duration] = fault_type
+
+    return labels
+
+# Función principal de simulación que genera el DataFrame con los datos simulados
+def simulate( 
+    duration_hours: float = SIM["duration_hours"],
+    dt_seconds: int = SIM["dt_seconds"],
+    seed: int = SIM["seed"],
+) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    n_steps = int(duration_hours * 3600 / dt_seconds)
+    timestamps = pd.date_range(
+        start="2024-01-15 06:00:00", periods=n_steps, freq=f"{dt_seconds}s"
+    )
+
+    fault_labels = inject_faults(n_steps, rng)
+
+
+    speed     = np.zeros(n_steps)
+    torque    = np.zeros(n_steps)
+    winding_t = np.zeros(n_steps)
+    current   = np.zeros(n_steps)
+    vibration_x = np.zeros(n_steps)
+    vibration_y = np.zeros(n_steps)
+    voltage   = np.zeros(n_steps)
+    efficiency = np.zeros(n_steps)
+
+
+    winding_t[0] = MOTOR["ambient_temp_c"] + 15.0  # ya algo caliente al inicio
+
+
+    hours = (np.arange(n_steps) * dt_seconds / 3600) % 24 # Hora del día para perfil de carga
+    load_profile = np.where(
+        (hours >= 6) & (hours < 14), 0.85,
+        np.where((hours >= 14) & (hours < 22), 0.70, 0.30)
+    )
+
+
+    for k in range(n_steps):
+        fault = fault_labels[k]
+        load  = load_profile[k]
+
+        # Modificadores según tipo de falla
+        load_mod  = 1.0
+        speed_mod = 1.0
+        vib_mod   = 1.0
+        volt_mod  = 1.0
+
+        if fault == 1:   # Sobrecalentamiento = mayor corriente
+            load_mod = 1.25
+        elif fault == 2: # Desbalanceo = vibración alta + velocidad inestable
+            vib_mod   = 4.5
+            speed_mod = 0.97
+        elif fault == 3: # Rodamiento = vibración muy alta, torque irregular
+            vib_mod   = 7.0
+            speed_mod = 0.94
+            load_mod  = 1.15
+        elif fault == 4: # Sobrecarga = corriente + temperatura elevadas
+            load_mod  = 1.45
+            speed_mod = 0.90
+
+        # Velocidad (rpm) con ruido gaussiano + bajada bajo carga
+        spd_setpoint = MOTOR["rated_speed_rpm"] * speed_mod * load
+        speed[k] = max(0, spd_setpoint + rng.normal(0, 8))
+
+        # Torque (Nm)
+        torque[k] = max(0, MOTOR["rated_torque_nm"] * load * load_mod
+                        + rng.normal(0, 2.5))
+
+        # Corriente (A) proporcional a carga
+        current[k] = max(0, MOTOR["rated_current_a"] * load * load_mod
+                         + rng.normal(0, 0.8))
+
+        # Voltaje (V) con fluctuaciones de red
+        voltage[k] = MOTOR["rated_voltage_v"] * volt_mod + rng.normal(0, 4.0)
+
+        # Vibración (mm/s RMS) ruido base + pico en fallas
+        base_vib = 1.5 + load * 1.2
+        vibration_x[k] = max(0, base_vib * vib_mod + rng.normal(0, 0.3))
+        vibration_y[k] = max(0, base_vib * vib_mod * 0.9 + rng.normal(0, 0.25))
+
+        # Temperatura del bobinado modelo térmico diferencial
+        I = current[k]
+        T_prev = winding_t[k - 1] if k > 0 else winding_t[0]
+        dT = dt_seconds * (
+            MOTOR["thermal_alpha"] * I**2
+            - MOTOR["thermal_beta"] * (T_prev - MOTOR["ambient_temp_c"])
+        )
+        winding_t[k] = np.clip(T_prev + dT + rng.normal(0, 0.3), 20, 160)
+
+        # Eficiencia
+        omega = speed[k] * 2 * np.pi / 60
+        P_out = torque[k] * omega
+        P_in  = voltage[k] * current[k] * np.sqrt(3) * MOTOR["power_factor"]
+        efficiency[k] = np.clip(P_out / (P_in + 1e-6), 0.0, 1.0)
+
+
+    df = pd.DataFrame({ # Construir DataFrame con todas las variables simuladas
+        "timestamp":    timestamps,
+        "speed_rpm":    np.round(speed, 2),
+        "torque_nm":    np.round(torque, 2),
+        "winding_temp_c": np.round(winding_t, 2),
+        "current_a":    np.round(current, 2),
+        "vibration_x":  np.round(vibration_x, 3),
+        "vibration_y":  np.round(vibration_y, 3),
+        "voltage_v":    np.round(voltage, 2),
+        "efficiency":   np.round(efficiency, 4),
+        "fault_code":   fault_labels,
+        "fault_label":  [FAULT_LABELS[f] for f in fault_labels],
+    })
+
+    return df
