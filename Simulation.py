@@ -17,3 +17,20 @@ MOTOR = {
     "ambient_temp_c": 25.0,      # Temperatura ambiente en °C
     "max_winding_temp_c": 120.0, # Temperatura máxima del bobinado en °C 
 }
+
+
+
+
+SIM = {                   # Diccionario con parámetros de simulación
+    "duration_hours": 72, # Duración total de la simulación en horas
+    "dt_seconds": 2,      # Paso de tiempo en segundos
+    "seed": 42,           # Semilla para reproducibilidad de la simulación
+}
+
+FAULT_LABELS = {          # Diccionario para mapear etiquetas de falla a nombres legibles
+    0: "normal",
+    1: "overheating",
+    2: "imbalance",
+    3: "bearing_fault",
+    4: "overload",
+}
