@@ -203,9 +203,8 @@ def simulate(
 
 
 def print_summary(df: pd.DataFrame) -> None:  # Imprime resumen estadístico y distribución de fallas
-
-    print("RESUMEN DE SIMULACIÓN")
     print("\n")
+    print("RESUMEN DE SIMULACIÓN")
     print(f"  Total de muestras   : {len(df):,}")
     print(f"  Duración simulada   : {len(df) * SIM['dt_seconds'] / 3600:.1f} horas")
     print(f"  Fecha inicio        : {df['timestamp'].iloc[0]}")
@@ -216,8 +215,7 @@ def print_summary(df: pd.DataFrame) -> None:  # Imprime resumen estadístico y d
     counts = df["fault_label"].value_counts()
     for label, count in counts.items():
         pct = count / len(df) * 100
-        bar = "█" * int(pct / 2)
-        print(f"    {label:<18} {count:>6,}  {pct:5.1f}%  {bar}")
+        print(f"    {label:<18} {count:>6,}  {pct:5.1f}%  ")
     print()
     print( "Estadísticas de variables clave:")
     cols = ["speed_rpm", "winding_temp_c", "current_a", "vibration_x", "efficiency"]
