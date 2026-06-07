@@ -1,3 +1,30 @@
+# Genera datos sintéticos realistas de un motor eléctrico trifásico.
+# Incluye condiciones normales, degradación progresiva y fallas inyectadas.
+
+# Variables simuladas:
+#  - speed_rpm       : velocidad angular (rpm)
+#  - torque_nm       : torque en el eje (Nm)
+#  - winding_temp_c  : temperatura del bobinado (°C)
+#  - current_a       : corriente de fase (A)
+#  - vibration_x     : vibración eje X (mm/s)
+#  - vibration_y     : vibración eje Y (mm/s)
+#  - voltage_v       : voltaje de alimentación (V)
+#  - efficiency      : eficiencia calculada (0-1)
+#  - fault_type      : etiqueta de falla (0=normal, 1=sobrecalentamiento,
+#                     2=desbalanceo, 3=falla de rodamiento, 4=sobrecarga)
+
+# Modelo físico simplificado:
+#  P_out = torque * omega
+#  P_in  = voltage * current * sqrt(3) * pf
+#  eff   = P_out / P_in
+#  T_winding[k+1] = T_winding[k] + dt * (alpha * I^2 - beta * (T - T_ambient))
+
+
+
+
+
+
+# Librerias utilizadas
 import numpy as np
 import pandas as pd
 from pathlib import Path  # Para manejar rutas de archivos de manera más fácil
