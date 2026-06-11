@@ -269,7 +269,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--input",   default="data/raw/motor_data.csv")
     p.add_argument("--summary", action="store_true")
-    p.add_argument("--output",  default="predictive-maintenance-platform/data/processed/motor_features.parquet")
+    p.add_argument("--output",  default="data/processed/motor_features.parquet")
     args = p.parse_args()
     df = run_pipeline(args.input, args.output)
     if args.summary:
