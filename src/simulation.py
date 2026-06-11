@@ -1,247 +1,276 @@
-# Genera datos sintéticos realistas de un motor eléctrico trifásico.
-# Incluye condiciones normales, degradación progresiva y fallas inyectadas.
-
-# Variables simuladas:
-#  - speed_rpm       : velocidad angular (rpm)
-#  - torque_nm       : torque en el eje (Nm)
-#  - winding_temp_c  : temperatura del bobinado (°C)
-#  - current_a       : corriente de fase (A)
-#  - vibration_x     : vibración eje X (mm/s)
-#  - vibration_y     : vibración eje Y (mm/s)
-#  - voltage_v       : voltaje de alimentación (V)
-#  - efficiency      : eficiencia calculada (0-1)
-#  - fault_type      : etiqueta de falla (0=normal, 1=sobrecalentamiento,
-#                     2=desbalanceo, 3=falla de rodamiento, 4=sobrecarga)
-
-# Modelo físico simplificado:
-#  P_out = torque * omega
-#  P_in  = voltage * current * sqrt(3) * pf
-#  eff   = P_out / P_in
-#  T_winding[k+1] = T_winding[k] + dt * (alpha * I^2 - beta * (T - T_ambient))
-
-
-
-
-
-
-# Librerias utilizadas
 import numpy as np
 import pandas as pd
-from pathlib import Path  # Para manejar rutas de archivos de manera más fácil
-import argparse      # Para analizar los argumentos de la línea de comandos
+from pathlib import Path
+import logging
+import warnings
+warnings.filterwarnings("ignore")
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger(__name__)
 
-MOTOR = {
-    "rated_power_kw": 15.0,      # Potencia nominal en kW
-    "rated_speed_rpm": 1480.0,   # Velocidad nominal en RPM
-    "rated_torque_nm": 96.8,     # Torque nominal en Nm
-    "rated_current_a": 28.5,     # Corriente nominal en A
-    "rated_voltage_v": 380.0,    # Voltaje nominal en V
-    "power_factor": 0.87,        # Factor de potencia
-    "poles": 4,                  # Número de polos del motor
-    "thermal_alpha": 0.0012,     # coef. calentamiento por corriente
-    "thermal_beta": 0.0045,      # coef. disipación térmica
-    "ambient_temp_c": 25.0,      # Temperatura ambiente en °C
-    "max_winding_temp_c": 120.0, # Temperatura máxima del bobinado en °C 
+# Limites fisicos del motor. Cualquier valor fuera de rango se considera
+# error del sensor y se reemplaza por NaN antes de interpolar.
+PHYSICAL_BOUNDS = {
+    "speed_rpm":      (300,  1600),
+    "torque_nm":      (0,    200),
+    "winding_temp_c": (15,   165),
+    "current_a":      (0,    50),
+    "vibration_x":    (0,    30),
+    "vibration_y":    (0,    30),
+    "voltage_v":      (340,  420),
+    "efficiency":     (0,    1.05),
 }
 
+# Ventanas de rolling en numero de pasos. El sensor mide cada 2s,
+# entonces 15 pasos = 30s, 150 pasos = 5min, 450 pasos = 15min.
+ROLLING_WINDOWS = {"30s": 15, "5min": 150, "15min": 450}
+ROLLING_VARS    = ["speed_rpm", "winding_temp_c", "current_a", "vibration_x", "vibration_y"]
+LAG_VARS        = ["speed_rpm", "winding_temp_c", "current_a", "vibration_x"]
+LAG_STEPS       = [1, 5, 10]
+
+# Cuantos pasos hacia adelante define el target will_fault_10min.
+# 300 pasos * 2s = 600s = 10 minutos.
+FAULT_HORIZON = 300
 
 
-
-SIM = {                   # Diccionario con parámetros de simulación
-    "duration_hours": 72, # Duración total de la simulación en horas
-    "dt_seconds": 2,      # Paso de tiempo en segundos
-    "seed": 42,           # Semilla para reproducibilidad de la simulación
-}
-
-FAULT_LABELS = {          # Diccionario para mapear etiquetas de falla a nombres legibles
-                          # La idea es clasificar cada paso de tiempo con una etiqueta que indique si el motor está en condiciones normales o si presenta alguna falla específica
-    0: "normal",        
-    1: "overheating",   
-    2: "imbalance",
-    3: "bearing_fault", 
-    4: "overload", 
-}
-
-
-
-
-def inject_faults(n_steps: int, rng: np.random.Generator) -> np.ndarray: # Función para inyectar fallas en la simulación
-
-    labels = np.zeros(n_steps, dtype=int) 
-
-    # Cada tipo de falla ocurre 2-3 veces, con duración variable
-
-    fault_specs = [
-        (1, 3, 600, 1200),  
-        (2, 4, 300, 900),
-        (3, 2, 800, 2000),
-        (4, 3, 400, 1000),
-    ]
-
-    for fault_type, n_events, dur_min, dur_max in fault_specs: # Iterar sobre cada tipo de falla y sus especificaciones
-        for _ in range(n_events):
-            start = rng.integers(0, n_steps - dur_max)
-            duration = rng.integers(dur_min, dur_max)
-            labels[start : start + duration] = fault_type
-
-    return labels
-
-# Función principal de simulación que genera el DataFrame con los datos simulados
-def simulate( 
-    duration_hours: float = SIM["duration_hours"],
-    dt_seconds: int = SIM["dt_seconds"],
-    seed: int = SIM["seed"],
-) -> pd.DataFrame:
-    rng = np.random.default_rng(seed)
-    n_steps = int(duration_hours * 3600 / dt_seconds)
-    timestamps = pd.date_range(
-        start="2024-01-15 06:00:00", periods=n_steps, freq=f"{dt_seconds}s"
+def load_data(path):
+    # Lee el CSV crudo y asigna tipos explicitos a cada columna.
+    # float32 en vez de float64 reduce el uso de memoria a la mitad.
+    # parse_dates convierte la columna timestamp de texto a objeto datetime.
+    # Salida en consola: "129,600 filas cargadas"
+    path = Path(path)
+    log.info(f"Cargando {path}")
+    df = pd.read_csv(
+        path,
+        parse_dates=["timestamp"],
+        dtype={
+            "speed_rpm":      "float32",
+            "torque_nm":      "float32",
+            "winding_temp_c": "float32",
+            "current_a":      "float32",
+            "vibration_x":    "float32",
+            "vibration_y":    "float32",
+            "voltage_v":      "float32",
+            "efficiency":     "float32",
+            "fault_code":     "int8",
+        }
     )
-
-    fault_labels = inject_faults(n_steps, rng)
-
-
-    speed     = np.zeros(n_steps)
-    torque    = np.zeros(n_steps)
-    winding_t = np.zeros(n_steps)
-    current   = np.zeros(n_steps)
-    vibration_x = np.zeros(n_steps)
-    vibration_y = np.zeros(n_steps)
-    voltage   = np.zeros(n_steps)
-    efficiency = np.zeros(n_steps)
-
-
-    winding_t[0] = MOTOR["ambient_temp_c"] + 15.0  # ya algo caliente al inicio
-
-
-    hours = (np.arange(n_steps) * dt_seconds / 3600) % 24 # Hora del día para perfil de carga
-    load_profile = np.where(
-        (hours >= 6) & (hours < 14), 0.85,
-        np.where((hours >= 14) & (hours < 22), 0.70, 0.30)
-    )
-
-
-    for k in range(n_steps):
-        fault = fault_labels[k]
-        load  = load_profile[k]
-
-        # Modificadores según tipo de falla
-        load_mod  = 1.0
-        speed_mod = 1.0
-        vib_mod   = 1.0
-        volt_mod  = 1.0
-
-        if fault == 1:   # Sobrecalentamiento = mayor corriente
-            load_mod = 1.25
-        elif fault == 2: # Desbalanceo = vibración alta + velocidad inestable
-            vib_mod   = 4.5
-            speed_mod = 0.97
-        elif fault == 3: # Rodamiento = vibración muy alta, torque irregular
-            vib_mod   = 7.0
-            speed_mod = 0.94
-            load_mod  = 1.15
-        elif fault == 4: # Sobrecarga = corriente + temperatura elevadas
-            load_mod  = 1.45
-            speed_mod = 0.90
-
-        # Velocidad (rpm) con ruido gaussiano + bajada bajo carga
-        spd_setpoint = MOTOR["rated_speed_rpm"] * speed_mod * load
-        speed[k] = max(0, spd_setpoint + rng.normal(0, 8))
-
-        # Torque (Nm)
-        torque[k] = max(0, MOTOR["rated_torque_nm"] * load * load_mod
-                        + rng.normal(0, 2.5))
-
-        # Corriente (A) proporcional a carga
-        current[k] = max(0, MOTOR["rated_current_a"] * load * load_mod
-                         + rng.normal(0, 0.8))
-
-        # Voltaje (V) con fluctuaciones de red
-        voltage[k] = MOTOR["rated_voltage_v"] * volt_mod + rng.normal(0, 4.0)
-
-        # Vibración (mm/s RMS) ruido base + pico en fallas
-        base_vib = 1.5 + load * 1.2
-        vibration_x[k] = max(0, base_vib * vib_mod + rng.normal(0, 0.3))
-        vibration_y[k] = max(0, base_vib * vib_mod * 0.9 + rng.normal(0, 0.25))
-
-        # Temperatura del bobinado modelo térmico diferencial
-        I = current[k]
-        T_prev = winding_t[k - 1] if k > 0 else winding_t[0]
-        dT = dt_seconds * (
-            MOTOR["thermal_alpha"] * I**2
-            - MOTOR["thermal_beta"] * (T_prev - MOTOR["ambient_temp_c"])
-        )
-        winding_t[k] = np.clip(T_prev + dT + rng.normal(0, 0.3), 20, 160)
-
-        # Eficiencia
-        omega = speed[k] * 2 * np.pi / 60
-        P_out = torque[k] * omega
-        P_in  = voltage[k] * current[k] * np.sqrt(3) * MOTOR["power_factor"]
-        efficiency[k] = np.clip(P_out / (P_in + 1e-6), 0.0, 1.0)
-
-
-    df = pd.DataFrame({ # Construir DataFrame con todas las variables simuladas
-        "timestamp":    timestamps,
-        "speed_rpm":    np.round(speed, 2),
-        "torque_nm":    np.round(torque, 2),
-        "winding_temp_c": np.round(winding_t, 2),
-        "current_a":    np.round(current, 2),
-        "vibration_x":  np.round(vibration_x, 3),
-        "vibration_y":  np.round(vibration_y, 3),
-        "voltage_v":    np.round(voltage, 2),
-        "efficiency":   np.round(efficiency, 4),
-        "fault_code":   fault_labels,
-        "fault_label":  [FAULT_LABELS[f] for f in fault_labels],
-    })
-
+    df = df.sort_values("timestamp").reset_index(drop=True)
+    log.info(f"  {len(df):,} filas cargadas")
     return df
 
 
+def clean_data(df):
+    # Tres pasos en orden:
+    # 1. Elimina filas con timestamp duplicado.
+    # 2. Marca como NaN los valores fuera de PHYSICAL_BOUNDS e interpola.
+    # 3. Garantiza frecuencia regular de 2s con resample. Si hay gaps en
+    #    los datos los rellena interpolando entre los vecinos.
+    # fault_label es texto y no puede entrar al resample numerico,
+    # por eso se separa, se hace el resample, y se vuelve a unir con join.
+    # Salida en consola: "129,600 -> 129,600 filas | 0 duplicados | 0 outliers corregidos"
+    log.info("Limpiando datos...")
+    n0 = len(df)
+
+    n_dup = df.duplicated(subset=["timestamp"]).sum()
+    if n_dup:
+        df = df.drop_duplicates(subset=["timestamp"])
+
+    numeric = [c for c in PHYSICAL_BOUNDS if c in df.columns]
+    n_out = 0
+    for col, (lo, hi) in PHYSICAL_BOUNDS.items():
+        if col not in df.columns:
+            continue
+        mask = (df[col] < lo) | (df[col] > hi)
+        n_out += mask.sum()
+        df.loc[mask, col] = np.nan
+
+    if n_out:
+        df[numeric] = df[numeric].interpolate(method="linear", limit_direction="both")
+
+    non_numeric = ["fault_label"] if "fault_label" in df.columns else []
+    df_label    = df[["timestamp"] + non_numeric].copy() if non_numeric else None
+
+    numeric_df = df.drop(columns=non_numeric)
+    numeric_df = numeric_df.set_index("timestamp").resample("2s").mean()
+    numeric_df = numeric_df.interpolate(method="time").reset_index()
+
+    if df_label is not None:
+        df_label   = df_label.drop_duplicates("timestamp").set_index("timestamp")
+        numeric_df = numeric_df.set_index("timestamp")
+        numeric_df = numeric_df.join(df_label, how="left")
+        numeric_df["fault_label"] = numeric_df["fault_label"].ffill().bfill()
+        numeric_df = numeric_df.reset_index()
+
+    df = numeric_df
+    log.info(f"  {n0:,} -> {len(df):,} filas | {n_dup} duplicados | {n_out} outliers corregidos")
+    return df
 
 
+def validate_data(df):
+    # Cuatro checks que actuan como contrato del dato.
+    # Si alguno falla el pipeline lanza ValueError y se detiene.
+    # Es mejor fallar aqui que entrenar modelos con datos corruptos.
+    # Salida en consola: "OK — 129,600 filas sin errores"
+    log.info("Validando...")
+    errors = []
+
+    for col in PHYSICAL_BOUNDS:
+        if col not in df.columns:
+            continue
+        if df[col].isnull().sum():
+            errors.append(f"{col} tiene nulos")
+
+    if not df["timestamp"].is_monotonic_increasing:
+        errors.append("timestamps desordenados")
+
+    if len(df) < 1000:
+        errors.append(f"dataset muy pequeno: {len(df)}")
+
+    if "fault_code" in df.columns and (df["fault_code"] > 0).mean() < 0.001:
+        errors.append("menos del 0.1% de fallas")
+
+    if errors:
+        raise ValueError("Validacion fallida:\n" + "\n".join(errors))
+
+    log.info(f"  OK — {len(df):,} filas sin errores")
 
 
-def print_summary(df: pd.DataFrame) -> None:  # Imprime resumen estadístico y distribución de fallas
-    print("\n")
-    print("RESUMEN DE SIMULACIÓN")
-    print(f"  Total de muestras   : {len(df):,}")
-    print(f"  Duración simulada   : {len(df) * SIM['dt_seconds'] / 3600:.1f} horas")
-    print(f"  Fecha inicio        : {df['timestamp'].iloc[0]}")
-    print(f"  Fecha fin           : {df['timestamp'].iloc[-1]}")
-    print(f"  Frecuencia          : cada {SIM['dt_seconds']} segundos")
-    print()
-    print("Distribución de fallas:")
-    counts = df["fault_label"].value_counts()
-    for label, count in counts.items():
-        pct = count / len(df) * 100
-        print(f"    {label:<18} {count:>6,}  {pct:5.1f}%  ")
-    print()
-    print( "Estadísticas de variables clave:")
-    cols = ["speed_rpm", "winding_temp_c", "current_a", "vibration_x", "efficiency"]
-    print(df[cols].describe().round(2).to_string())
-    print("═" * 60 + "\n")
+def feature_engineering(df):
+    # Genera 84 features nuevas a partir de las 8 variables originales.
+    # El modelo no puede aprender tendencias viendo solo el valor actual,
+    # necesita contexto temporal. Estas features se lo dan.
+    # Salida en consola: "92 features generadas | 97 columnas totales"
+    log.info("Generando features...")
+    df = df.copy()
 
-    
-def main(): # Función principal para ejecutar la simulación y guardar resultados
-    parser = argparse.ArgumentParser(description="Simulador de motor eléctrico") # Se define parser para argumentos de línea de comandos
-    parser.add_argument("--hours",  type=float, default=72,  help="Duración en horas")
-    parser.add_argument("--dt",     type=int,   default=2,   help="Paso temporal (seg)")
-    parser.add_argument("--seed",   type=int,   default=42,  help="Semilla aleatoria")
-    parser.add_argument("--output", type=str,   default=r"C:\Users\tito_\project-ia-ml\data\raw\motor_data.csv",
-                        help="Ruta de salida del CSV")
-    args = parser.parse_args() # Se define args para almacenar los argumentos ingresados por el usuario
+    # Rolling stats: media, std, min y max en ventanas de 30s, 5min y 15min.
+    # Ejemplo: winding_temp_c_rstd_5min detecta inestabilidad termica.
+    for var in ROLLING_VARS:
+        if var not in df.columns:
+            continue
+        for label, w in ROLLING_WINDOWS.items():
+            s = df[var].rolling(w, min_periods=1)
+            df[f"{var}_rmean_{label}"] = s.mean().astype("float32")
+            df[f"{var}_rstd_{label}"]  = s.std().fillna(0).astype("float32")
+            df[f"{var}_rmin_{label}"]  = s.min().astype("float32")
+            df[f"{var}_rmax_{label}"]  = s.max().astype("float32")
 
-    print(f"Simulando {args.hours}h de operación con dt={args.dt}s")
-    df = simulate(duration_hours=args.hours, dt_seconds=args.dt, seed=args.seed)
+    # Gradientes: derivada numerica dX/dt.
+    # Una temperatura de 90C estable es muy distinta a una que llego
+    # a 90C subiendo 2C por segundo. El gradiente captura esa diferencia.
+    dt = 2.0
+    for col, src in [
+        ("temp_gradient",    "winding_temp_c"),
+        ("speed_gradient",   "speed_rpm"),
+        ("current_gradient", "current_a"),
+        ("vib_x_gradient",   "vibration_x"),
+    ]:
+        df[col] = (df[src].diff().fillna(0) / dt).astype("float32")
 
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(out_path, index=False)
-    print(f"Datos guardados en: {out_path}  ({len(df):,} filas)")
+    # Interacciones fisicas: combinaciones de variables con significado real.
+    # El modelo puede descubrirlas solo, pero darselas ya calculadas
+    # acelera el entrenamiento y mejora la interpretabilidad.
+    omega = df["speed_rpm"] * (2 * np.pi / 60)
+    df["power_estimated"]     = (omega * df["torque_nm"]).astype("float32")
+    df["thermal_stress"]      = (df["winding_temp_c"] / (df["current_a"] + 0.1)).astype("float32")
+    df["vibration_magnitude"] = np.sqrt(df["vibration_x"]**2 + df["vibration_y"]**2).astype("float32")
+    df["vibration_ratio"]     = (df["vibration_x"] / (df["vibration_y"] + 0.01)).astype("float32")
+    df["speed_load_ratio"]    = (df["speed_rpm"] / (df["current_a"] + 0.1)).astype("float32")
 
-    print_summary(df) # Imprime resumen estadístico y distribución de fallas
+    # Lag features: valor de la variable N pasos atras.
+    # shift(1) es el valor anterior, shift(5) es 10s atras, shift(10) es 20s atras.
+    # Dan memoria temporal al modelo sin necesitar una red neuronal recurrente.
+    for var in LAG_VARS:
+        if var not in df.columns:
+            continue
+        for lag in LAG_STEPS:
+            df[f"{var}_lag_{lag}"] = df[var].shift(lag).bfill().astype("float32")
+
+    # Features temporales: hora del dia y turno.
+    # El modelo aprende que ciertos turnos tienen mas carga y mas fallas.
+    df["hour_of_day"]   = df["timestamp"].dt.hour.astype("int8")
+    df["day_of_week"]   = df["timestamp"].dt.dayofweek.astype("int8")
+    df["is_peak_shift"] = df["hour_of_day"].between(6, 21).astype("int8")
+    df["shift"]         = pd.cut(
+        df["hour_of_day"],
+        bins=[-1, 6, 14, 22, 24],
+        labels=["night", "morning", "afternoon", "night2"]
+    ).astype(str)
+
+    # Target: 1 si en los proximos 10 minutos ocurre alguna falla, 0 si no.
+    # Se calcula invirtiendo el dataframe, aplicando rolling max hacia atras,
+    # y volviendo a invertir. Solo existe en entrenamiento, nunca en produccion.
+    if "fault_code" in df.columns:
+        fault_bin = (df["fault_code"] > 0).astype(int)
+        df["will_fault_10min"] = (
+            fault_bin.iloc[::-1]
+            .rolling(FAULT_HORIZON, min_periods=1)
+            .max()
+            .iloc[::-1]
+            .astype("int8")
+            .values
+        )
+        log.info(f"  Target: {df['will_fault_10min'].mean()*100:.1f}% con falla inminente")
+
+    n_feat = len([c for c in df.columns if c not in
+                  ["timestamp", "fault_code", "fault_label", "will_fault_10min", "shift"]])
+    log.info(f"  {n_feat} features generadas | {len(df.columns)} columnas totales")
+    return df
 
 
-if __name__ == "__main__": # Ejecutar la función
-    main()
+def save_processed_data(df, path):
+    # Guarda en formato Parquet con compresion snappy.
+    # mkdir crea la carpeta data/processed/ si no existe.
+    # Parquet es columnar: si el modelo solo necesita 2 columnas,
+    # solo lee esas 2 del disco sin cargar las otras 95.
+    # Salida en consola: "Guardado: data/processed/motor_features.parquet (29.5 MB)"
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path, index=False, compression="snappy", engine="pyarrow")
+    log.info(f"Guardado: {path}  ({path.stat().st_size/1e6:.1f} MB)")
+
+
+def run_pipeline(
+    input_path="data/raw/motor_data.csv",
+    output_path="data/processed/motor_features.parquet",
+) -> pd.DataFrame:
+    # Ejecuta las 5 etapas en orden.
+    # Si validate_data falla, el pipeline se detiene y no guarda nada.
+    log.info("=" * 55)
+    log.info("  PIPELINE - DATA ENGINEERING")
+    log.info("=" * 55)
+    df = load_data(input_path)
+    df = clean_data(df)
+    validate_data(df)
+    df = feature_engineering(df)
+    save_processed_data(df, output_path)
+    log.info("=" * 55)
+    return df
+
+
+def feature_summary(df: pd.DataFrame) -> pd.DataFrame:
+    # Resumen estadistico de todas las features. Util para diagnostico.
+    # Se llama con --summary desde la terminal.
+    skip = {"timestamp", "fault_code", "fault_label", "shift", "will_fault_10min"}
+    cols = [c for c in df.columns if c not in skip]
+    s = df[cols].describe().T
+    s["null_pct"] = (df[cols].isnull().sum() / len(df) * 100).round(2)
+    s["dtype"]    = df[cols].dtypes
+    return s
+
+
+if __name__ == "__main__":
+    import argparse
+    p = argparse.ArgumentParser()
+    p.add_argument("--input",   default="data/raw/motor_data.csv")
+    p.add_argument("--summary", action="store_true")
+    p.add_argument("--output",  default="predictive-maintenance-platform/data/processed/motor_features.parquet")
+    args = p.parse_args()
+    df = run_pipeline(args.input, args.output)
+    if args.summary:
+        print(feature_summary(df).to_string())
